@@ -1,206 +1,149 @@
 # PipelineIQ
 
-PipelineIQ is an AI-powered CI/CD failure intelligence and auto-remediation platform. The
-repository now contains the initial working monorepo alongside the original planning documents.
+**When a CI build fails, PipelineIQ reads the logs, finds the root cause, scores how risky a fix
+would be, and opens a pull request with the fix — or stops and asks a human, depending on the risk.**
 
-## Current implementation
+[Live demo](https://pipeline-iq-frontend-two.vercel.app) · [API docs (local)](http://localhost:8000/docs) · [Architecture decisions](./ARCHITECTURE_DECISIONS.md)
 
-- FastAPI service with health/readiness endpoints and structured error handling
-- GitHub OAuth with signed state, encrypted provider tokens, and HttpOnly cookie sessions
-- Deterministic, explainable risk-scoring and policy endpoint
-- Verified GitHub webhook signatures with delivery idempotency and event normalization
-- MongoDB persistence for all eight planned collections and their indexes
-- React + TypeScript dashboard preview using TanStack Query
-- Shared TypeScript and Python contracts
-- MongoDB and optional Kafka local infrastructure
-- CI quality gates for linting, type checking, builds, and tests
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![React](https://img.shields.io/badge/React_19-20232A?logo=react&logoColor=61DAFB)
+![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white)
+![MongoDB](https://img.shields.io/badge/MongoDB-47A248?logo=mongodb&logoColor=white)
+![Tests](https://img.shields.io/badge/tests-147-brightgreen)
 
-### Run locally
+---
+
+## The problem
+
+A red CI build costs a developer 15–30 minutes: open the run, scroll thousands of log lines, find
+the real error, match it against the diff, write the fix, push, wait. Most of those failures are
+boring — a missing import, a broken test assertion, a dependency bump. PipelineIQ automates the
+boring ones and refuses to touch the dangerous ones.
+
+## How it works
+
+```mermaid
+flowchart LR
+    GH[GitHub Actions<br/>workflow fails] -->|signed webhook| WH[Webhook receiver<br/>HMAC verify + dedupe]
+    WH --> M[1 · Monitor<br/>fetch logs, classify error]
+    M --> D[2 · Diagnose<br/>LLM: logs + git diff → root cause]
+    D --> R[3 · Risk score<br/>deterministic 0–100]
+    R -->|score < 30| AF[Auto-fix PR]
+    R -->|30–59| AP[Fix proposed,<br/>needs approval]
+    R -->|≥ 60| BL[Blocked:<br/>human only]
+    AF --> PR[Pull request on GitHub]
+    AP --> PR
+```
+
+Each failed run moves through four stages, and every stage's status, inputs and output are stored
+so the dashboard can show exactly *why* PipelineIQ did what it did.
+
+| Stage | What happens |
+|---|---|
+| **Monitor** | Pulls the run logs and classifies the failure (test, import, timeout, OOM, dependency, lint, container… 16 classes) and extracts an error signature for spotting repeats. |
+| **Diagnose** | Sends the trimmed logs plus the commit diff to an LLM and gets back structured JSON: root cause, affected files, confidence. |
+| **Risk** | A **deterministic, explainable** score — no LLM. Points for failed tests (+20), targeting `main` (+25), touching security/deploy/dependency files (+25), change size, file count, missing review, repeat failures. Every point comes with a human-readable reason. |
+| **Auto-fix** | Generates a minimal patch, creates a branch, commits through the Git Data API and opens a PR describing the diagnosis — but only if the risk policy allows it. |
+
+### Design choices I'm proud of
+
+- **The LLM never decides whether to act.** Diagnosis and patch writing use an LLM; the decision to
+  apply a fix comes from a deterministic risk score with fixed, auditable rules. You can always
+  answer "why did it open this PR?"
+- **Permission gates for AI agents.** Every agent has a permission level (`suggestion_only`,
+  `apply_with_approval`, `auto_apply_safe`) and constraints enforced by an AI-safety service before
+  any write happens.
+- **Multi-provider LLM gateway with circuit breakers.** Each agent has its own primary and fallback
+  provider (GitHub Models, Groq, OpenAI). A provider that keeps failing is tripped open and skipped
+  instead of stalling the pipeline.
+- **Webhooks done properly.** HMAC signature verification, idempotency on `X-GitHub-Delivery`, and
+  event normalization, so a GitHub retry never runs the pipeline twice.
+- **Security basics taken seriously.** GitHub OAuth with signed state, provider tokens encrypted at
+  rest, HttpOnly cookie sessions, and an audit trail of every incident event.
+
+## Tech stack
+
+| Layer | Tools |
+|---|---|
+| Backend | Python 3.12, FastAPI, Pydantic, Beanie/MongoDB, optional Kafka (aiokafka) |
+| AI | GitHub Models, Groq, OpenAI behind one gateway with fallback chains |
+| Frontend | React 19, TypeScript, Vite, TanStack Query, Tailwind |
+| Monorepo & CI | Turborepo, shared Python/TS contracts, GitHub Actions (ruff, mypy, pytest, eslint, build) |
+| Infra | Docker Compose (MongoDB, Kafka), Vercel (frontend) |
+
+## Try it
 
 ```bash
 cp .env.example .env.local
 make install
-make infra-up
-make dev
+make infra-up      # MongoDB (+ optional Kafka) in Docker
+make dev           # API on :8000, dashboard on :5173
 ```
 
-The dashboard runs at `http://localhost:5173`, the API at `http://localhost:8000`, and interactive
-API documentation at `http://localhost:8000/docs`.
-
-GitHub webhooks are accepted at `POST /api/github/webhooks` after setting
-`GITHUB_APP_WEBHOOK_SECRET`. Completed workflow runs are normalized and stored once per
-`X-GitHub-Delivery` value.
-
-### Working API slice
+Score a change without any setup beyond the API:
 
 ```bash
 curl -X POST http://localhost:8000/api/risk/assess \
   -H 'Content-Type: application/json' \
-  -d '{"signals":{"branch":"main","files_changed":3,"lines_changed":100,"touches_sensitive_files":false,"tests_failed":true,"has_required_review":false,"prior_similar_failures":0}}'
+  -d '{"signals":{"branch":"main","files_changed":3,"lines_changed":100,
+       "touches_sensitive_files":false,"tests_failed":true,
+       "has_required_review":false,"prior_similar_failures":0}}'
 ```
 
-## Planning documentation
+```json
+{ "score": 58, "band": "medium", "action": "approval_required",
+  "factors": [
+    {"name": "failed_tests", "points": 20, "reason": "The pipeline contains failed tests."},
+    {"name": "production_branch", "points": 25, "reason": "The change targets the protected 'main' branch."},
+    {"name": "change_size", "points": 2, "reason": "The change modifies 100 lines."},
+    {"name": "file_count", "points": 1, "reason": "The change spans 3 files."},
+    {"name": "missing_review", "points": 10, "reason": "The change has no required review approval."}
+  ] }
+```
 
-This directory contains all planning documents for recreating the PipelineIQ project with the exact same core functionality while adding significant improvements.
+To process real failures, create a GitHub App, set `GITHUB_APP_WEBHOOK_SECRET`, and point its
+webhook at `POST /api/github/webhooks`. Full steps: [DEVELOPER_SETUP_GUIDE.md](./DEVELOPER_SETUP_GUIDE.md).
+
+## Project structure
+
+```
+packages/
+├── backend/    FastAPI app — services/ holds each pipeline stage, the LLM gateway and AI safety
+├── frontend/   React dashboard and landing page
+└── shared/     Python + TypeScript contracts shared by both sides
+```
+
+## Status and roadmap
+
+Working today: OAuth, GitHub App webhooks, the four-stage pipeline, risk scoring and policy,
+LLM diagnosis and auto-fix PR creation, collaborative incident workspaces, audit log, 147 backend tests in CI.
+
+Next:
+- [ ] Feed real diff stats (files/lines changed, sensitive paths, review status) into the risk stage — it currently uses only branch and test-failure signals from the run
+- [ ] Per-workspace risk profiles instead of the default thresholds
+- [ ] Slack notifications and a feedback loop that learns from accepted/rejected fixes
+- [ ] Prometheus metrics and OpenTelemetry traces
+
+## What I learned building it
+
+- Why you keep an LLM *out* of the decision path: deterministic scoring made every action
+  explainable and testable, which the LLM version never was.
+- Circuit breakers and fallback chains turn flaky third-party APIs into a reliable pipeline.
+- Idempotent webhook handling matters more than it looks — GitHub retries deliveries.
+- Writing ADRs before code ([15 of them](./ARCHITECTURE_DECISIONS.md)) made the rebuild much faster.
+
+## Design docs
+
+[Project plan](./PROJECT_RECREATION_PLAN.md) · [Architecture decisions](./ARCHITECTURE_DECISIONS.md) ·
+[Implementation phases](./IMPLEMENTATION_PHASES.md) · [API spec](./API_SPEC.md) ·
+[Data models](./DATA_MODELS.md) · [Testing strategy](./TESTING_STRATEGY.md) ·
+[Security](./SECURITY_CONSIDERATIONS.md) · [Deployment](./DEPLOYMENT_GUIDE.md) ·
+[Migration](./MIGRATION_GUIDE.md)
+
+PipelineIQ began as a hackathon build (HackToFuture 4) and was rebuilt as a production-grade
+monorepo.
 
 ---
 
-## Document Index
-
-### 📋 Core Planning
-| Document | Description |
-|----------|-------------|
-| **[PROJECT_RECREATION_PLAN.md](./PROJECT_RECREATION_PLAN.md)** | Master plan with architecture analysis, data models, API contracts, improvements, phases, and success criteria |
-| **[ARCHITECTURE_DECISIONS.md](./ARCHITECTURE_DECISIONS.md)** | 15 Architecture Decision Records (ADRs) covering monorepo, database, auth, LLM, frontend, deployment, security, observability |
-| **[IMPLEMENTATION_PHASES.md](./IMPLEMENTATION_PHASES.md)** | Detailed task breakdown for 6 phases (12 weeks) with definition of done and risk mitigation |
-
-### 🏗️ Technical Specifications
-| Document | Description |
-|----------|-------------|
-| **[API_SPEC.md](./API_SPEC.md)** | Complete OpenAPI 3.1 specification with all endpoints, request/response schemas, error formats, webhook payloads |
-| **[DATA_MODELS.md](./DATA_MODELS.md)** | Full MongoDB/Beanie schema for all 8 collections with indexes, relationships, examples, and query patterns |
-| **[DEPLOYMENT_GUIDE.md](./DEPLOYMENT_GUIDE.md)** | Step-by-step production deployment (Vercel + Render + MongoDB Atlas + GitHub Apps + Kafka) |
-
-### 🔧 Developer Resources
-| Document | Description |
-|----------|-------------|
-| **[DEVELOPER_SETUP_GUIDE.md](./DEVELOPER_SETUP_GUIDE.md)** | Local development setup with prerequisites, GitHub Apps, LLM providers, tunneling, workflows, IDE config |
-| **[TESTING_STRATEGY.md](./TESTING_STRATEGY.md)** | Test pyramid with unit/integration/contract/E2E/load testing, tools, CI integration, coverage targets |
-| **[SECURITY_CONSIDERATIONS.md](./SECURITY_CONSIDERATIONS.md)** | Threat model, security controls by layer, compliance, secure development practices, vulnerability disclosure |
-| **[MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md)** | Blue-green migration strategy, data migration scripts, config mapping, rollback procedures, validation |
-
----
-
-## Quick Reference
-
-### Original Project Structure (Preserved Logic)
-```
-hacktofuture4-D02/
-├── pipelineIQ/              # FastAPI backend → packages/backend
-├── pipelineIQ-frontend/     # React + Vite → packages/frontend
-├── flask_app/               # Demo service (keep separate)
-├── docs/                    # Setup guides
-└── scripts/                 # Operational scripts
-```
-
-### New Monorepo Structure
-```
-pipelineiq/
-├── packages/
-│   ├── backend/             # FastAPI + Beanie + aiokafka
-│   ├── frontend/            # React 19 + Vite + TanStack Query
-│   ├── shared/              # Python + TypeScript shared types
-│   └── docs/                # Docusaurus documentation site
-├── turbo.json               # Turborepo config
-└── docker-compose.*.yml     # Local/prod infrastructure
-```
-
-### Core Functionality (MUST PRESERVE)
-1. ✅ GitHub OAuth 2.0 authentication
-2. ✅ GitHub App installation & webhooks
-3. ✅ Workflow failure detection (monitor)
-4. ✅ AI diagnosis (error + diff)
-5. ✅ Deterministic risk scoring (0-100)
-6. ✅ Policy engine (auto-fix/approval/block)
-7. ✅ Auto-fix PR generation
-8. ✅ Slack notifications
-9. ✅ Feedback loop (report + resolution)
-10. ✅ Memory for learned patterns
-11. ✅ Dashboard for workspace management
-
-### Key Improvements
-| Area | Improvement |
-|------|-------------|
-| **Code Quality** | Type hints, tests, linting, structured logging |
-| **Architecture** | Kafka consumer groups, DLQ, caching, circuit breakers |
-| **Security** | Field encryption, token rotation, rate limiting, audit logs |
-| **Observability** | Prometheus, OpenTelemetry, Grafana, health checks |
-| **Features** | Multi-repo, branch policies, custom rules, GitLab support |
-| **Frontend** | TanStack Query, error boundaries, accessibility, real-time |
-| **DX** | Dev containers, Makefile, LocalStack, MSW, docs site |
-
----
-
-## Getting Started
-
-### For Architects/Leads
-1. Read **[PROJECT_RECREATION_PLAN.md](./PROJECT_RECREATION_PLAN.md)** - Full context
-2. Review **[ARCHITECTURE_DECISIONS.md](./ARCHITECTURE_DECISIONS.md)** - Key technical choices
-3. Check **[IMPLEMENTATION_PHASES.md](./IMPLEMENTATION_PHASES.md)** - Timeline and tasks
-
-### For Backend Engineers
-1. **[DATA_MODELS.md](./DATA_MODELS.md)** - Database schema
-2. **[API_SPEC.md](./API_SPEC.md)** - API contracts
-3. **[DEVELOPER_SETUP_GUIDE.md](./DEVELOPER_SETUP_GUIDE.md)** - Local dev environment
-4. **[TESTING_STRATEGY.md](./TESTING_STRATEGY.md)** - Testing approach
-
-### For Frontend Engineers
-1. **[DEVELOPER_SETUP_GUIDE.md](./DEVELOPER_SETUP_GUIDE.md)** - Local dev environment
-2. **[API_SPEC.md](./API_SPEC.md)** - API contracts (shared types in `packages/shared`)
-3. **[TESTING_STRATEGY.md](./TESTING_STRATEGY.md)** - Frontend testing
-
-### For DevOps/SRE
-1. **[DEPLOYMENT_GUIDE.md](./DEPLOYMENT_GUIDE.md)** - Production deployment
-2. **[SECURITY_CONSIDERATIONS.md](./SECURITY_CONSIDERATIONS.md)** - Security hardening
-3. **[TESTING_STRATEGY.md](./TESTING_STRATEGY.md)** - Load testing
-4. **[MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md)** - Migration strategy
-
-### For Security Review
-1. **[SECURITY_CONSIDERATIONS.md](./SECURITY_CONSIDERATIONS.md)** - Full threat model and controls
-2. **[ARCHITECTURE_DECISIONS.md](./ARCHITECTURE_DECISIONS.md)** - ADR-013 Security
-
----
-
-## Migration Path
-
-```
-Original (hacktofuture4-D02)          New (pipelineiq)
-├── pipelineIQ/        ──────────▶    ├── packages/backend/
-├── pipelineIQ-frontend/ ────────▶    ├── packages/frontend/
-├── flask_app/         ──────────▶    (keep as-is or separate repo)
-├── docs/              ──────────▶    packages/docs/
-└── scripts/           ──────────▶    packages/backend/scripts/
-```
-
-**Zero-downtime migration** via blue-green deployment with feature flags.
-
----
-
-## Success Criteria
-
-### Functional Parity
-- [ ] All original API endpoints work identically
-- [ ] All original UI flows work identically
-- [ ] Same webhook processing behavior
-- [ ] Same risk scoring for same inputs
-- [ ] Same auto-fix PR generation
-
-### Quality Gates
-- [ ] Unit test coverage ≥ 80%
-- [ ] Integration test coverage ≥ 60%
-- [ ] Zero critical/high vulnerabilities
-- [ ] Lighthouse score ≥ 90
-- [ ] p95 latency < 500ms
-- [ ] Webhook processing < 2s end-to-end
-
-### Operational Readiness
-- [ ] Single-command staging deploy
-- [ ] Tested rollback procedure
-- [ ] Runbooks for top 10 scenarios
-- [ ] SLOs defined and measured
-
----
-
-## Next Steps
-
-1. **Review** all documents with stakeholders
-2. **Prioritize** improvements based on team capacity
-3. **Initialize** new monorepo with Turborepo
-4. **Begin Phase 1** implementation (Foundation)
-5. **Weekly sync** to track progress
-
----
-
-*Generated: 2026-09-26*
-*Project: PipelineIQ Recreation*
-*Version: 1.0*
+Built by **Akshat Godika** — B.Tech CSE, NIIT University · [GitHub](https://github.com/AkshatGo)
