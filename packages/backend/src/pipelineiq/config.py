@@ -64,6 +64,8 @@ class Settings(BaseSettings):
     GITHUB_APP_WEBHOOK_SECRET: str | None = None
     GITHUB_WEBHOOK_MAX_BYTES: int = Field(default=10_000_000, ge=1024)
 
+    PIPELINE_MAX_CONCURRENCY: int = Field(default=4, ge=1, le=64)
+
     KAFKA_ENABLED: bool = False
     KAFKA_BOOTSTRAP_SERVERS: str = "localhost:9092"
     SLACK_ENABLED: bool = False
@@ -77,24 +79,26 @@ class Settings(BaseSettings):
     GITHUB_TOKEN: str | None = None
     GITHUB_MODELS_API_BASE_URL: str = "https://models.github.ai/inference"
 
+    LLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=60, gt=0, le=600)
+
     # Agent provider configuration
     MONITOR_AGENT_PRIMARY_PROVIDER: str = "github_models"
-    MONITOR_AGENT_PRIMARY_MODEL: str = "gpt-4o-mini"
+    MONITOR_AGENT_PRIMARY_MODEL: str = "openai/gpt-4o-mini"
     MONITOR_AGENT_FALLBACK_PROVIDER: str = "groq"
     MONITOR_AGENT_FALLBACK_MODEL: str = "llama-3.3-70b-versatile"
 
     DIAGNOSIS_AGENT_PRIMARY_PROVIDER: str = "groq"
     DIAGNOSIS_AGENT_PRIMARY_MODEL: str = "llama-3.3-70b-versatile"
     DIAGNOSIS_AGENT_FALLBACK_PROVIDER: str = "github_models"
-    DIAGNOSIS_AGENT_FALLBACK_MODEL: str = "gpt-4o-mini"
+    DIAGNOSIS_AGENT_FALLBACK_MODEL: str = "openai/gpt-4o-mini"
 
     RISK_AGENT_PRIMARY_PROVIDER: str = "github_models"
-    RISK_AGENT_PRIMARY_MODEL: str = "gpt-4o-mini"
+    RISK_AGENT_PRIMARY_MODEL: str = "openai/gpt-4o-mini"
     RISK_AGENT_FALLBACK_PROVIDER: str = "groq"
     RISK_AGENT_FALLBACK_MODEL: str = "llama-3.3-70b-versatile"
 
     AUTOFIX_AGENT_PRIMARY_PROVIDER: str = "github_models"
-    AUTOFIX_AGENT_PRIMARY_MODEL: str = "gpt-4o-mini"
+    AUTOFIX_AGENT_PRIMARY_MODEL: str = "openai/gpt-4o-mini"
     AUTOFIX_AGENT_FALLBACK_PROVIDER: str = "groq"
     AUTOFIX_AGENT_FALLBACK_MODEL: str = "llama-3.3-70b-versatile"
 
@@ -109,8 +113,25 @@ class Settings(BaseSettings):
             missing.append("ENCRYPTION_KEY")
         if not self.COOKIE_SECURE:
             missing.append("COOKIE_SECURE=true")
+        if not self.FRONTEND_URL.startswith("https://"):
+            missing.append("FRONTEND_URL (https)")
         if missing:
             raise ValueError(f"Production security settings are missing: {', '.join(missing)}")
+        return self
+
+    @model_validator(mode="after")
+    def validate_encryption_key(self) -> "Settings":
+        if self.ENCRYPTION_KEY:
+            from cryptography.fernet import Fernet
+
+            try:
+                Fernet(self.ENCRYPTION_KEY.encode())
+            except (ValueError, TypeError) as exc:
+                raise ValueError(
+                    "ENCRYPTION_KEY must be a Fernet key: 32 url-safe base64-encoded bytes. "
+                    'Generate one with: python -c "from cryptography.fernet import Fernet; '
+                    'print(Fernet.generate_key().decode())"'
+                ) from exc
         return self
 
     @property

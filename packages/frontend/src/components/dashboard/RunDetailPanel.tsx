@@ -1,6 +1,9 @@
 import { XIcon, GitBranchIcon, AlertTriangleIcon, CheckCircleIcon, ClockIcon, RefreshCwIcon, ArrowUpRightIcon, GitCommitIcon, FileTextIcon, GitPullRequestIcon } from 'lucide-react';
 import type { PipelineRunResponse } from "@pipelineiq/shared";
+import { useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { riskTextClass } from '../../utils/risk';
+import { autofixApprove, autofixReject } from '../../api/pipelineRuns';
 
 interface RunDetailPanelProps {
   run: PipelineRunResponse;
@@ -8,6 +11,23 @@ interface RunDetailPanelProps {
 }
 
 export function RunDetailPanel({ run, onClose }: RunDetailPanelProps) {
+  const queryClient = useQueryClient();
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const decide = useMutation({
+    mutationFn: (decision: 'approve' | 'reject') =>
+      decision === 'approve'
+        ? autofixApprove(run.workspace_id, run.id)
+        : autofixReject(run.workspace_id, run.id),
+    onSuccess: () => {
+      setDecisionError(null);
+      void queryClient.invalidateQueries({ queryKey: ['pipelineRuns', run.workspace_id] });
+    },
+    onError: () => setDecisionError('Could not apply that decision. Try again.'),
+  });
+  const fixFiles: Array<{ path: string }> = Array.isArray(run.autofix_report_json?.files)
+    ? run.autofix_report_json.files
+    : [];
+
   const riskConfig = {
     low: { dot: 'bg-fix', label: 'Low', text: 'text-fix' },
     medium: { dot: 'bg-copper', label: 'Medium', text: 'text-copper' },
@@ -20,7 +40,11 @@ export function RunDetailPanel({ run, onClose }: RunDetailPanelProps) {
     return 'high';
   };
 
-  const riskBand = getRiskBand(run.risk_score);
+  // Prefer the band the backend computed with the workspace's own thresholds.
+  const riskBand =
+    run.risk_band && run.risk_band in riskConfig
+      ? (run.risk_band as keyof typeof riskConfig)
+      : getRiskBand(run.risk_score);
   const risk = riskConfig[riskBand];
 
   const actionConfig = {
@@ -169,6 +193,39 @@ export function RunDetailPanel({ run, onClose }: RunDetailPanelProps) {
               <FileTextIcon className="h-5 w-5 text-copper" />
               <p className="font-medium text-paper">{run.workflow_name}</p>
             </div>
+          </div>
+        )}
+
+        {run.autofix_status === 'awaiting_approval' && (
+          <div className="rounded-lg border border-copper/40 bg-ink p-4">
+            <p className="text-[12px] text-muted mb-2">Proposed fix awaiting approval</p>
+            {run.autofix_report_json?.summary && (
+              <p className="text-sm text-paper mb-2">{String(run.autofix_report_json.summary)}</p>
+            )}
+            {fixFiles.length > 0 && (
+              <ul className="mb-3 space-y-1 font-mono text-[12px] text-muted">
+                {fixFiles.map((file) => (
+                  <li key={file.path}>{file.path}</li>
+                ))}
+              </ul>
+            )}
+            <div className="flex gap-2">
+              <button
+                onClick={() => decide.mutate('approve')}
+                disabled={decide.isPending}
+                className="rounded-md bg-copper px-3 py-1.5 text-sm font-semibold text-ink hover:brightness-110 disabled:opacity-50"
+              >
+                Open pull request
+              </button>
+              <button
+                onClick={() => decide.mutate('reject')}
+                disabled={decide.isPending}
+                className="rounded-md border border-line px-3 py-1.5 text-sm text-muted hover:text-paper disabled:opacity-50"
+              >
+                Reject
+              </button>
+            </div>
+            {decisionError && <p className="mt-2 text-[12px] text-fail">{decisionError}</p>}
           </div>
         )}
 

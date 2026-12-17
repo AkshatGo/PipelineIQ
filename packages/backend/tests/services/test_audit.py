@@ -1,12 +1,13 @@
 """Tests for AuditService."""
 
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from beanie import PydanticObjectId
 
-from pipelineiq.services.audit import AuditService
 from pipelineiq.models import IncidentEvent
+from pipelineiq.services.audit import AuditService
 
 
 @pytest.fixture

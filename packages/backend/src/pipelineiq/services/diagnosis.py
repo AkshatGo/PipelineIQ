@@ -10,6 +10,7 @@ from pipelineiq.config import Settings
 from pipelineiq.github.github_app_client import GitHubAppClient
 from pipelineiq.models import PipelineRun
 from pipelineiq.services.llm_gateway import AgentType, get_llm_gateway
+from pipelineiq.services.repo_context import fetch_commit_diff, split_repository
 
 DIAGNOSIS_SYSTEM_PROMPT = """You are an expert CI/CD failure analyst. Analyze the provided workflow failure logs and git diff to determine:
 
@@ -44,22 +45,6 @@ class DiagnosisResult:
     provider: str
     model: str
     raw_response: str
-
-
-async def fetch_workflow_diff(
-    client: GitHubAppClient,
-    installation_id: int,
-    owner: str,
-    repo: str,
-    base_sha: str,
-    head_sha: str,
-) -> dict[str, Any] | None:
-    """Fetch the git diff between base and head commits."""
-    try:
-        compare = await client.get_compare(installation_id, owner, repo, base_sha, head_sha)
-        return compare
-    except Exception:
-        return None
 
 
 def format_diff_for_llm(diff_data: dict[str, Any] | None) -> str:
@@ -133,21 +118,13 @@ async def run_diagnosis(
     if not error_logs and pipeline_run.monitor_summary:
         error_logs = pipeline_run.monitor_summary
 
-    # Fetch diff
+    # Diff the failing commit against its parent so the model sees what changed.
     diff_text = "No diff available."
-    if pipeline_run.repository_full_name and pipeline_run.commit_sha:
-        owner, repo = pipeline_run.repository_full_name.split("/", 1)
-        # Try to get the base commit SHA from the workflow run
-        # For push events, base is typically the previous commit on the branch
-        # For PR events, base is the target branch HEAD
-        base_sha = pipeline_run.commit_sha  # Will be overridden by get_compare if needed
-        diff_data = await fetch_workflow_diff(
-            client,
-            pipeline_run.installation_id or 0,
-            owner,
-            repo,
-            base_sha,
-            pipeline_run.commit_sha,
+    parts = split_repository(pipeline_run.repository_full_name)
+    if parts and pipeline_run.commit_sha and pipeline_run.installation_id:
+        owner, repo = parts
+        diff_data = await fetch_commit_diff(
+            client, pipeline_run.installation_id, owner, repo, pipeline_run.commit_sha
         )
         diff_text = format_diff_for_llm(diff_data)
 
@@ -169,7 +146,7 @@ async def run_diagnosis(
         # LLM gateway failed (all providers exhausted)
         return DiagnosisResult(
             error_type="Unknown",
-            possible_causes=[f"LLM diagnosis failed: {str(exc)}"],
+            possible_causes=[f"LLM diagnosis failed: {type(exc).__name__}"],
             latest_working_change="Unknown",
             suggested_fixes=["Review logs manually", "Check LLM provider configuration"],
             provider="none",

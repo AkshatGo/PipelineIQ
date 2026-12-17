@@ -10,6 +10,7 @@ from pipelineiq.services.pipeline_runtime import PipelineRuntime
 
 class MockSettings:
     KAFKA_ENABLED = False
+    PIPELINE_MAX_CONCURRENCY = 2
     GITHUB_API_URL = "https://api.github.com"
 
 
@@ -41,6 +42,10 @@ class MockPipelineRun:
         self.risk_report_json = {}
         self.risk_inputs_json = {}
         self.autofix_mode = None
+        self.commit_sha = None
+        self.conclusion = "failure"
+        self.error_summary = None
+        self.id = None
 
 
 @pytest.fixture

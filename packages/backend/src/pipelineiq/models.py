@@ -135,6 +135,7 @@ class PipelineRun(Document):
     diagnosis_status: str = "pending"
     risk_status: str = "pending"
     monitor_summary: str | None = None
+    monitor_error: str | None = None
     monitor_report_json: dict[str, Any] = Field(default_factory=dict)
     monitor_logs_excerpt: list[str] = Field(default_factory=list)
     diagnosis_report: str | None = None
@@ -150,6 +151,7 @@ class PipelineRun(Document):
     autofix_status: str = "pending"
     autofix_mode: str | None = None
     autofix_report_url: str | None = None
+    autofix_report_json: dict[str, Any] = Field(default_factory=dict)
     autofix_pr_url: str | None = None
     autofix_execution_id: str | None = None
     autofix_error: str | None = None
@@ -179,6 +181,7 @@ class PipelineRun(Document):
             "autofix_status",
             "branch",
             "commit_sha",
+            IndexModel([("repository_full_name", ASCENDING), ("error_summary", ASCENDING)]),
             IndexModel([("created_at", DESCENDING)], expireAfterSeconds=31_536_000),
         ]
 

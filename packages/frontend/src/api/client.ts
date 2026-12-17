@@ -7,16 +7,17 @@ export const api = axios.create({
   withCredentials: true,
 });
 
+// Pages that work without a session; a 401 there is expected and must not redirect.
+const PUBLIC_PATHS = ["/", "/login"];
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (axios.isAxiosError(error) && error.response?.status === 401) {
-      // Clear any stored auth data
-      localStorage.clear();
-      sessionStorage.clear();
-      // Redirect to login page
-      if (window.location.pathname !== "/login") {
-        window.location.href = "/login";
+      const isSessionProbe = error.config?.url?.endsWith("/auth/me");
+      const onPublicPage = PUBLIC_PATHS.includes(window.location.pathname);
+      if (!isSessionProbe && !onPublicPage) {
+        window.location.assign("/login");
       }
     }
     return Promise.reject(error);

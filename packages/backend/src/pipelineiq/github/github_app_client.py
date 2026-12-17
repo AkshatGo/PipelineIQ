@@ -1,8 +1,10 @@
 """GitHub App integration: installation tokens, API client, webhook handling."""
 
+import io
 import json
 import time
-from datetime import timedelta
+import zipfile
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -74,8 +76,13 @@ async def get_installation_token(
 
     data = response.json()
     token = data["token"]
-    # GitHub tokens expire in 1 hour
     expires_at = time.time() + 3600
+    raw_expiry = data.get("expires_at")
+    if isinstance(raw_expiry, str):
+        try:
+            expires_at = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            pass
     installation_token_cache.set(installation_id, token, expires_at)
     return token  # type: ignore[no-any-return]
 
@@ -111,15 +118,19 @@ class GitHubAppClient:
     async def get_workflow_run_logs(
         self, installation_id: int, owner: str, repo: str, run_id: int
     ) -> str:
-        """Fetch workflow run logs."""
-        async with httpx.AsyncClient(timeout=30) as client:
+        """Fetch workflow run logs as text.
+
+        GitHub answers with a 302 redirect to a short-lived ZIP archive holding one text
+        file per job step, so the redirect is followed and the archive is unpacked.
+        """
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             response = await client.get(
                 f"{self.settings.GITHUB_API_URL}/repos/{owner}/{repo}/actions/runs/{run_id}/logs",
                 headers=await self._get_headers(installation_id),
             )
         if response.is_error:
-            raise GitHubAppError(f"Failed to fetch workflow logs: {response.text}")
-        return response.text
+            raise GitHubAppError(f"Failed to fetch workflow logs: {response.status_code}")
+        return extract_log_text(response.content)
 
     async def get_workflow_run(
         self, installation_id: int, owner: str, repo: str, run_id: int
@@ -146,6 +157,17 @@ class GitHubAppClient:
         if response.is_error:
             raise GitHubAppError(f"Failed to get commit: {response.text}")
         return response.json()  # type: ignore[no-any-return]
+
+    async def get_parent_sha(
+        self, installation_id: int, owner: str, repo: str, sha: str
+    ) -> str | None:
+        """Return the first parent of a commit, or None for a root commit."""
+        commit = await self.get_commit(installation_id, owner, repo, sha)
+        parents = commit.get("parents") or []
+        if not parents:
+            return None
+        parent_sha = parents[0].get("sha")
+        return parent_sha if isinstance(parent_sha, str) else None
 
     async def get_compare(
         self, installation_id: int, owner: str, repo: str, base: str, head: str
@@ -342,6 +364,90 @@ class GitHubAppClient:
         if response.is_error:
             raise GitHubAppError(f"Failed to merge PR: {response.text}")
         return response.json()  # type: ignore[no-any-return]
+
+
+MAX_LOG_BYTES = 2_000_000
+
+
+def extract_log_text(content: bytes, max_bytes: int = MAX_LOG_BYTES) -> str:
+    """Turn the GitHub logs payload (a ZIP archive, or plain text) into bounded text.
+
+    Only the tail of the logs is kept when they exceed max_bytes, because the failing
+    step is almost always at the end of a job.
+    """
+    if not content:
+        return ""
+    if not zipfile.is_zipfile(io.BytesIO(content)):
+        text = content.decode("utf-8", errors="replace")
+        return text[-max_bytes:]
+    parts: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        # Top-level files are whole-job logs that duplicate the per-step files.
+        names = sorted(n for n in archive.namelist() if not n.endswith("/"))
+        step_files = [n for n in names if "/" in n] or names
+        for name in step_files:
+            info = archive.getinfo(name)
+            if info.file_size > max_bytes * 5:
+                continue
+            with archive.open(info) as handle:
+                data = handle.read(max_bytes)
+            parts.append(f"===== {name} =====\n" + data.decode("utf-8", errors="replace"))
+    text = "\n".join(parts)
+    return text[-max_bytes:]
+
+
+async def get_installation_account(installation_id: int, settings: Settings) -> dict[str, Any]:
+    """Look up which GitHub account an installation belongs to, authenticated as the app."""
+    app_jwt = generate_jwt(settings.GITHUB_APP_ID or "", settings.github_app_private_key_pem)
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            f"{settings.GITHUB_API_URL}/app/installations/{installation_id}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {app_jwt}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+    if response.is_error:
+        raise GitHubAppError(f"Failed to look up installation: {response.status_code}")
+    account = response.json().get("account") or {}
+    return account if isinstance(account, dict) else {}
+
+
+async def user_can_manage_installation(
+    *,
+    installation_id: int,
+    user_github_id: int,
+    user_access_token: str,
+    settings: Settings,
+) -> bool:
+    """Decide whether the signed-in user owns, or administers, the installation's account.
+
+    GitHub's install callback carries installation_id as a plain query parameter, so it
+    must never be trusted on its own: anyone could paste another account's id and start
+    receiving that account's CI logs.
+    """
+    account = await get_installation_account(installation_id, settings)
+    account_type = account.get("type")
+    if account_type == "User":
+        return bool(account.get("id") == user_github_id)
+    if account_type != "Organization" or not account.get("login"):
+        return False
+    async with httpx.AsyncClient(timeout=15) as client:
+        response = await client.get(
+            f"{settings.GITHUB_API_URL}/user/memberships/orgs/{account['login']}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {user_access_token}",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+    if response.status_code in (403, 404):
+        return False
+    if response.is_error:
+        raise GitHubAppError(f"Failed to check org membership: {response.status_code}")
+    membership = response.json()
+    return bool(membership.get("state") == "active" and membership.get("role") == "admin")
 
 
 def create_installation_state(workspace_id: str, user_id: str, settings: Settings) -> str:

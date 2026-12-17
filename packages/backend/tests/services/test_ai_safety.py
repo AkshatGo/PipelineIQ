@@ -1,17 +1,18 @@
 """Tests for AI Safety Service."""
 
-import pytest
 import fnmatch
+
+import pytest
 from beanie import PydanticObjectId
 
 from pipelineiq.services.ai_safety import (
-    AISafetyService,
     AgentConfig,
-    AIConstraint,
-    SafetyCheckResult,
-    AIPermissionLevel,
     AICapability,
+    AIConstraint,
+    AIPermissionLevel,
+    AISafetyService,
     ConstraintType,
+    SafetyCheckResult,
 )
 
 
@@ -171,7 +172,7 @@ class TestAISafetyService:
 
     def test_check_safety_safe_change_auto_apply(self, ai_safety_service):
         """Test safe change classification for auto-apply."""
-        from pipelineiq.services.ai_safety import AgentConfig, AIConstraint, AICapability, ConstraintType
+        from pipelineiq.services.ai_safety import AICapability, AIConstraint, ConstraintType
 
         safe_config = AgentConfig(
             agent_type="test_safe",
@@ -199,7 +200,7 @@ class TestAISafetyService:
 
     def test_check_safety_unsafe_file_not_auto_applied(self, ai_safety_service):
         """Test that unsafe files are not auto-applied."""
-        from pipelineiq.services.ai_safety import AgentConfig, AICapability, AIPermissionLevel
+        from pipelineiq.services.ai_safety import AICapability, AIPermissionLevel
 
         safe_config = AgentConfig(
             agent_type="test_safe",
@@ -236,7 +237,7 @@ class TestAISafetyService:
 
     def test_register_agent(self, ai_safety_service):
         """Test registering a custom agent."""
-        from pipelineiq.services.ai_safety import AgentConfig, AICapability
+        from pipelineiq.services.ai_safety import AICapability
 
         custom_config = AgentConfig(
             agent_type="custom",
@@ -253,7 +254,7 @@ class TestAISafetyService:
 
     def test_safe_change_classification(self, ai_safety_service):
         """Test safe change classification logic."""
-        from pipelineiq.services.ai_safety import AgentConfig, AICapability, AIPermissionLevel
+        from pipelineiq.services.ai_safety import AICapability, AIPermissionLevel
 
         # Create a test agent with AUTO_APPLY_SAFE permission for testing
         safe_config = AgentConfig(
@@ -263,7 +264,6 @@ class TestAISafetyService:
             capabilities=[AICapability.WRITE_FILE],
             constraints=[],
         )
-        original_agents = ai_safety_service.DEFAULT_AGENTS.copy()
         ai_safety_service.DEFAULT_AGENTS["test_safe"] = safe_config
 
         try:
@@ -327,7 +327,6 @@ class TestAISafetyService:
 
     def test_agent_config_defaults(self):
         """Test AgentConfig default values."""
-        from pipelineiq.services.ai_safety import AgentConfig
 
         config = AgentConfig(agent_type="test", name="Test")
         assert config.permission == AIPermissionLevel.SUGGESTION_ONLY
@@ -338,7 +337,6 @@ class TestAISafetyService:
 
     def test_safety_check_result_defaults(self):
         """Test SafetyCheckResult default values."""
-        from pipelineiq.services.ai_safety import SafetyCheckResult
 
         result = SafetyCheckResult(allowed=True)
         assert result.allowed is True

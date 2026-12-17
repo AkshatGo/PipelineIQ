@@ -88,7 +88,7 @@ async def test_completed_failure_is_normalized_and_saved() -> None:
 
     assert receipt.received
     assert receipt.workspace_id == "66f8a1b2c3d4e5f6a7b8c9d1"
-    assert receipt.kafka_topic == "pipeline-events"
+    assert receipt.duplicate is False
     assert store.saved_event is not None
     assert store.saved_event.health_status == "failed"
     assert store.saved_event.triggered_by == "octocat"

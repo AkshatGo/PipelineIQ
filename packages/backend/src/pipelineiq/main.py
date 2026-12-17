@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import structlog
+from bson.errors import InvalidId
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,6 +28,7 @@ from pipelineiq.errors import (
     pipelineiq_error_handler,
     validation_error_handler,
 )
+from pipelineiq.services.pipeline_runtime import get_pipeline_runtime
 
 logger = structlog.get_logger()
 
@@ -37,7 +39,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logger.info("application_started", environment=settings.APP_ENV, version=__version__)
     if settings.DATABASE_CONNECT_ON_STARTUP:
         await connect_database(settings)
+    if settings.KAFKA_ENABLED:
+        logger.warning("kafka_not_implemented", detail="KAFKA_ENABLED is ignored")
+    runtime = get_pipeline_runtime(settings)
+    await runtime.start()
     yield
+    await runtime.stop()
     close_database()
     logger.info("application_stopped")
 
@@ -82,6 +89,15 @@ def create_app() -> FastAPI:
     @application.get("/", tags=["system"])
     async def root() -> dict[str, str]:
         return {"message": "PipelineIQ API is running"}
+
+    @application.exception_handler(InvalidId)
+    async def invalid_object_id(request: Request, exc: InvalidId) -> JSONResponse:
+        return error_response(
+            request,
+            status_code=404,
+            code="NOT_FOUND",
+            message="Resource not found",
+        )
 
     @application.exception_handler(Exception)
     async def unhandled_exception(request: Request, exc: Exception) -> JSONResponse:

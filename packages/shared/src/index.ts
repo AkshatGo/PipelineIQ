@@ -180,6 +180,7 @@ export interface PipelineRunResponse {
   diagnosis_status: string;
   risk_status: string;
   monitor_summary?: string;
+  monitor_error?: string;
   monitor_report_json: Record<string, any>;
   monitor_logs_excerpt: string[];
   diagnosis_report?: string;
@@ -195,6 +196,7 @@ export interface PipelineRunResponse {
   autofix_status: string;
   autofix_mode?: string;
   autofix_report_url?: string;
+  autofix_report_json?: Record<string, any>;
   autofix_pr_url?: string;
   autofix_execution_id?: string;
   autofix_error?: string;

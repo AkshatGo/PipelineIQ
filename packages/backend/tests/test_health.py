@@ -23,5 +23,7 @@ async def test_readiness_exposes_optional_services() -> None:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/ready")
 
-    assert response.status_code == 200
+    # No database in unit tests: readiness must fail loudly so traffic is not routed here.
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
     assert response.json()["checks"]["kafka"] == "disabled"

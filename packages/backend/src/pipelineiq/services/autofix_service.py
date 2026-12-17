@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from pipelineiq.config import Settings
 from pipelineiq.github.github_app_client import GitHubAppClient, GitHubAppError
 from pipelineiq.models import AutoFixExecution, AutoFixMemory, PipelineRun
+from pipelineiq.services.ai_safety import AICapability, get_ai_safety_service
 from pipelineiq.services.llm_gateway import AgentType, get_llm_gateway
+from pipelineiq.services.repo_context import fetch_commit_diff, fetch_text_file, split_repository
 
 AUTOFIX_SYSTEM_PROMPT = (
     "You are an expert software engineer. Generate a minimal, safe fix for the "
     "CI/CD failure described below.\n\n"
     "Constraints:\n"
-    "- Modify at most 3 files\n"
+    "- Modify at most 3 files, and only files whose current content is shown to you\n"
+    "- Return the COMPLETE new content of each file you change, not a fragment\n"
     "- Make minimal changes - only fix the specific issue\n"
     "- Preserve existing code style and patterns\n"
     "- Add tests if the fix changes behavior\n"
@@ -35,15 +38,19 @@ AUTOFIX_JSON_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
-                    "original_content": {"type": "string"},
                     "new_content": {"type": "string"},
                 },
-                "required": ["path", "original_content", "new_content"],
+                "required": ["path", "new_content"],
             },
         },
     },
     "required": ["summary", "files"],
 }
+
+
+MAX_FIX_FILES = 3
+MAX_CONTEXT_FILES = 5
+MAX_CONTEXT_FILE_CHARS = 40_000
 
 
 @dataclass
@@ -55,41 +62,8 @@ class AutoFixResult:
     provider: str
     model: str
     raw_response: str
-
-
-async def fetch_file_content(
-    client: GitHubAppClient,
-    installation_id: int,
-    owner: str,
-    repo: str,
-    path: str,
-    ref: str,
-) -> str | None:
-    """Fetch a file's content from the repository."""
-    try:
-        result = await client.get_file_content(installation_id, owner, repo, path, ref)
-        if result and "content" in result:
-            import base64
-
-            return base64.b64decode(result["content"]).decode("utf-8")
-    except Exception:
-        pass
-    return None
-
-
-async def get_changed_files_from_diff(
-    client: GitHubAppClient,
-    installation_id: int,
-    owner: str,
-    repo: str,
-    base_sha: str,
-    head_sha: str,
-) -> list[dict[str, Any]]:
-    """Get list of changed files from the diff."""
-    compare = await client.get_compare(installation_id, owner, repo, base_sha, head_sha)
-    if not compare:
-        return []
-    return compare.get("files", [])  # type: ignore[no-any-return]
+    requires_approval: bool = False
+    rejected: list[dict[str, str]] = field(default_factory=list)
 
 
 def build_autofix_prompt(
@@ -99,8 +73,13 @@ def build_autofix_prompt(
     workflow_name: str,
     branch: str,
     suggested_fixes: list[str],
+    file_contents: dict[str, str] | None = None,
+    error_logs: str = "",
 ) -> list[dict[str, str]]:
     """Build the auto-fix prompt for the LLM."""
+    files_block = "\n\n".join(
+        f"--- {path} ---\n{content}" for path, content in (file_contents or {}).items()
+    ) or "No file contents available."
     user_prompt = f"""Generate a minimal fix for this CI/CD failure:
 
 **Workflow**: {workflow_name}
@@ -113,13 +92,21 @@ def build_autofix_prompt(
 **Suggested Fix Directions**:
 {chr(10).join(f"  - {f}" for f in suggested_fixes)}
 
-**Git Diff (base -> head)**:
+**Error Logs**:
+```
+{error_logs[:6000]}
+```
+
+**Git Diff (parent -> failing commit)**:
 ```
 {diff_text[:12000]}
 ```
 
-Provide fix as JSON with "summary" and "files" array containing
-"path", "original_content", "new_content"."""
+**Current content of the files you may change**:
+{files_block[:60000]}
+
+Provide the fix as JSON with "summary" and a "files" array of objects with
+"path" and "new_content" (the complete new file)."""
 
     return [
         {"role": "system", "content": AUTOFIX_SYSTEM_PROMPT},
@@ -157,28 +144,50 @@ async def generate_autofix(
     settings: Settings,
     client: GitHubAppClient,
 ) -> AutoFixResult:
-    """Generate an auto-fix patch using LLM."""
+    """Generate an auto-fix patch using the LLM, then validate it before it is stored.
+
+    The model only ever sees, and may only change, files that the failing commit touched,
+    with their real current content. Its output is checked against that content and
+    against the AI safety constraints, so a hallucinated or dangerous file never reaches
+    a pull request.
+    """
     gateway = get_llm_gateway(settings)
 
-    # Get diagnosis data
     diagnosis = pipeline_run.diagnosis_report_json or {}
     error_type = diagnosis.get("error_type", "Unknown")
     possible_causes = diagnosis.get("possible_causes", [])
     suggested_fixes = diagnosis.get("suggested_fixes", [])
+    error_logs = "\n".join(pipeline_run.monitor_logs_excerpt or [])
 
-    # Get diff
     diff_text = "No diff available."
-    if pipeline_run.repository_full_name and pipeline_run.commit_sha:
-        owner, repo = pipeline_run.repository_full_name.split("/", 1)
-        base_sha = pipeline_run.commit_sha[:7] + "0" * 33
-        diff_data = await client.get_compare(
-            pipeline_run.installation_id or 0,
-            owner,
-            repo,
-            base_sha,
-            pipeline_run.commit_sha,
+    file_contents: dict[str, str] = {}
+    parts = split_repository(pipeline_run.repository_full_name)
+    if parts and pipeline_run.commit_sha and pipeline_run.installation_id:
+        owner, repo = parts
+        diff_data = await fetch_commit_diff(
+            client, pipeline_run.installation_id, owner, repo, pipeline_run.commit_sha
         )
         diff_text = format_diff_for_llm(diff_data)
+        for changed in (diff_data or {}).get("files", []):
+            if len(file_contents) >= MAX_CONTEXT_FILES:
+                break
+            path = changed.get("filename")
+            if not path or changed.get("status") == "removed":
+                continue
+            content = await fetch_text_file(
+                client, pipeline_run.installation_id, owner, repo, path, pipeline_run.commit_sha
+            )
+            if content is not None and len(content) <= MAX_CONTEXT_FILE_CHARS:
+                file_contents[path] = content
+
+    if not file_contents:
+        return AutoFixResult(
+            summary="No changed source files could be loaded, so no fix was proposed",
+            files=[],
+            provider="none",
+            model="none",
+            raw_response="",
+        )
 
     messages = build_autofix_prompt(
         error_type=error_type,
@@ -187,6 +196,8 @@ async def generate_autofix(
         workflow_name=pipeline_run.workflow_name or "unknown",
         branch=pipeline_run.branch or "unknown",
         suggested_fixes=suggested_fixes,
+        file_contents=file_contents,
+        error_logs=error_logs,
     )
 
     response = await gateway.complete(
@@ -206,14 +217,59 @@ async def generate_autofix(
             model=response.model,
             raw_response=response.content,
         )
+    if not isinstance(data, dict):
+        data = {}
 
+    files, rejected, requires_approval = validate_fix_files(
+        data.get("files"), file_contents, pipeline_run.branch
+    )
     return AutoFixResult(
-        summary=data.get("summary", "No summary provided"),
-        files=data.get("files", []),
+        summary=str(data.get("summary") or "No summary provided"),
+        files=files,
         provider=response.provider.value,
         model=response.model,
         raw_response=response.content,
+        requires_approval=requires_approval,
+        rejected=rejected,
     )
+
+
+def validate_fix_files(
+    proposed: Any,
+    file_contents: dict[str, str],
+    branch: str | None,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], bool]:
+    """Keep only proposed changes that are safe to turn into a commit."""
+    safety = get_ai_safety_service()
+    accepted: list[dict[str, str]] = []
+    rejected: list[dict[str, str]] = []
+    requires_approval = False
+    for item in proposed if isinstance(proposed, list) else []:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        new_content = item.get("new_content")
+        if not isinstance(path, str) or not isinstance(new_content, str):
+            rejected.append({"path": str(path), "reason": "malformed entry"})
+            continue
+        if path not in file_contents:
+            rejected.append({"path": path, "reason": "file was not part of the failing change"})
+            continue
+        if not new_content.strip() or new_content == file_contents[path]:
+            rejected.append({"path": path, "reason": "no effective change"})
+            continue
+        check = safety.check_safety("autofix", AICapability.WRITE_FILE, path, branch)
+        if not check.allowed:
+            rejected.append({"path": path, "reason": check.reason or "blocked by safety policy"})
+            continue
+        requires_approval = requires_approval or check.requires_approval
+        if len(accepted) >= MAX_FIX_FILES:
+            rejected.append({"path": path, "reason": "too many files in one fix"})
+            continue
+        accepted.append(
+            {"path": path, "original_content": file_contents[path], "new_content": new_content}
+        )
+    return accepted, rejected, requires_approval
 
 
 async def create_fix_branch(
@@ -281,12 +337,8 @@ async def apply_fix_files(
         )
         commit_sha = commit_result["sha"]
 
-        # Update the branch reference (try update first, fall back to create)
-        try:
-            await client.update_ref(installation_id, owner, repo, branch, commit_sha)
-        except GitHubAppError:
-            # Branch might not exist yet, try to create it
-            await client.create_ref(installation_id, owner, repo, branch, commit_sha)
+        # Always a brand-new branch: never force-move a ref that may hold someone's work.
+        await client.create_ref(installation_id, owner, repo, branch, commit_sha)
 
         return commit_sha  # type: ignore[no-any-return]
     except Exception:
@@ -344,6 +396,66 @@ def build_pr_body(
 
 ---
 *This PR was generated automatically by PipelineIQ. Please review carefully before merging.*"""
+
+
+class AutoFixPullRequestError(RuntimeError):
+    pass
+
+
+async def open_fix_pull_request(
+    pipeline_run: PipelineRun,
+    settings: Settings,
+    client: GitHubAppClient,
+) -> str:
+    """Commit the stored, validated fix to a new branch and open a PR against the run's branch.
+
+    The PR is never merged here: a human merges it after review.
+    """
+    report = pipeline_run.autofix_report_json or {}
+    files = [
+        f
+        for f in report.get("files", [])
+        if isinstance(f, dict) and f.get("path") and isinstance(f.get("new_content"), str)
+    ]
+    parts = split_repository(pipeline_run.repository_full_name)
+    if not files or not parts or not pipeline_run.commit_sha or not pipeline_run.branch:
+        raise AutoFixPullRequestError("This run has no applicable fix to open as a pull request")
+    if not pipeline_run.installation_id:
+        raise AutoFixPullRequestError("This run is not linked to a GitHub App installation")
+    owner, repo = parts
+    suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+    fix_branch = f"pipelineiq/fix-{pipeline_run.run_id or pipeline_run.commit_sha[:7]}-{suffix}"
+    commit_sha = await apply_fix_files(
+        client,
+        pipeline_run.installation_id,
+        owner,
+        repo,
+        files,
+        fix_branch,
+        pipeline_run.commit_sha,
+    )
+    if commit_sha is None:
+        raise AutoFixPullRequestError("Could not commit the fix to a new branch")
+    result = AutoFixResult(
+        summary=str(report.get("summary", "")),
+        files=files,
+        provider=str(report.get("provider", "")),
+        model=str(report.get("model", "")),
+        raw_response="",
+    )
+    pr = await create_pull_request(
+        client,
+        pipeline_run.installation_id,
+        owner,
+        repo,
+        f"PipelineIQ fix: {pipeline_run.workflow_name or 'CI failure'} on {pipeline_run.branch}",
+        build_pr_body(pipeline_run, result, pipeline_run.autofix_execution_id or ""),
+        fix_branch,
+        pipeline_run.branch,
+    )
+    if not pr or not pr.get("html_url"):
+        raise AutoFixPullRequestError("GitHub did not accept the pull request")
+    return str(pr["html_url"])
 
 
 async def check_memory_for_auto_merge(

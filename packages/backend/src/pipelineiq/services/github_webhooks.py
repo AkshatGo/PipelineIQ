@@ -236,5 +236,4 @@ class WebhookIntake:
             branch=event.branch,
             commit_sha=event.commit_sha,
             triggered_by=event.triggered_by,
-            kafka_topic="pipeline-events" if created else None,
         )
