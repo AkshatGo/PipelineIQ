@@ -166,11 +166,11 @@ async def create_workspace(
     collaborative_workspace = await create_collaborative_workspace(pipeline_run, owner_object_id)
 
     # Initialize documents from GitHub
-    if pipeline_run.github_installation_id:
+    if pipeline_run.installation_id:
         settings = get_settings()
         client = GitHubAppClient(settings)
         await initialize_workspace_documents(
-            collaborative_workspace, client, pipeline_run.github_installation_id
+            collaborative_workspace, client, pipeline_run.installation_id
         )
 
     collaborative_workspace.status = "active"

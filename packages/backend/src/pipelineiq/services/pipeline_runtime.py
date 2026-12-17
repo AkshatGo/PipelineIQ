@@ -16,11 +16,48 @@ from pipelineiq.config import Settings
 from pipelineiq.github.github_app_client import GitHubAppClient
 from pipelineiq.models import PipelineRun
 from pipelineiq.services.autofix_service import generate_autofix
+from pipelineiq.services.change_signals import ChangeSignals, signals_from_commit
 from pipelineiq.services.diagnosis import apply_diagnosis_to_pipeline_run, run_diagnosis
-from pipelineiq.services.error_detection import detect_failure
+from pipelineiq.services.error_detection import detect_failure, extract_error_signature
 from pipelineiq.services.risk import assess_risk
 
 logger = structlog.get_logger()
+
+MAX_PRIOR_FAILURE_LOOKBACK = 50
+
+
+async def fetch_change_signals(client: GitHubAppClient, pipeline_run: PipelineRun) -> ChangeSignals:
+    """Read the triggering commit from GitHub; fall back to empty signals if unavailable."""
+    commit_sha = getattr(pipeline_run, "commit_sha", None)
+    if not commit_sha or not pipeline_run.repository_full_name:
+        return ChangeSignals()
+    owner, repo = pipeline_run.repository_full_name.split("/", 1)
+    try:
+        commit = await client.get_commit_details(
+            pipeline_run.installation_id or 0, owner, repo, commit_sha
+        )
+    except Exception:
+        logger.warning("change_signals_unavailable", delivery_id=pipeline_run.delivery_id)
+        return ChangeSignals()
+    return signals_from_commit(commit)
+
+
+async def count_prior_similar_failures(pipeline_run: PipelineRun) -> int:
+    """Count earlier failed runs in the same repository with the same error signature."""
+    report = getattr(pipeline_run, "monitor_report_json", None) or {}
+    signature = report.get("error_signature")
+    if not signature or signature == "unknown":
+        return 0
+    try:
+        return await PipelineRun.find(
+            PipelineRun.repository_full_name == pipeline_run.repository_full_name,
+            PipelineRun.health_status == "failed",
+            {"monitor_report_json.error_signature": signature},
+            PipelineRun.delivery_id != pipeline_run.delivery_id,
+        ).limit(MAX_PRIOR_FAILURE_LOOKBACK).count()
+    except Exception:
+        logger.warning("prior_failure_lookup_failed", delivery_id=pipeline_run.delivery_id)
+        return 0
 
 
 @dataclass
@@ -196,6 +233,7 @@ class PipelineRuntime:
             "health_status": health_status,
             "summary": summary,
             "excerpt_count": len(excerpts),
+            "error_signature": extract_error_signature(logs),
         }
         pipeline_run.monitor_model = "deterministic"
         pipeline_run.monitor_provider = "pipelineiq"
@@ -214,25 +252,23 @@ class PipelineRuntime:
         self,
         pipeline_run: PipelineRun,
         _settings: Settings,
-        _client: GitHubAppClient,
+        client: GitHubAppClient,
     ) -> None:
-        """Risk stage: assess deployment risk."""
-        # Build signals from pipeline run
-        signals = {
+        """Risk stage: assess deployment risk from the real change and failure history."""
+        from pipelineiq.contracts import RiskProfile, RiskSignals
+
+        change = await fetch_change_signals(client, pipeline_run)
+        prior_failures = await count_prior_similar_failures(pipeline_run)
+
+        signals: dict[str, Any] = {
             "branch": pipeline_run.branch or "unknown",
-            "files_changed": 0,
-            "lines_changed": 0,
-            "touches_sensitive_files": False,
+            "files_changed": change.files_changed,
+            "lines_changed": change.lines_changed,
+            "touches_sensitive_files": change.touches_sensitive_files,
             "tests_failed": pipeline_run.health_status == "failed",
             "has_required_review": False,
-            "prior_similar_failures": 0,
+            "prior_similar_failures": prior_failures,
         }
-
-        # TODO: Extract actual signals from GitHub API
-        # For now, use defaults with failed tests signal
-
-        # Import risk contracts
-        from pipelineiq.contracts import RiskProfile, RiskSignals
 
         risk_signals = RiskSignals(**signals)
         risk_profile = RiskProfile()  # Use workspace profile later
@@ -249,7 +285,11 @@ class PipelineRuntime:
                 {"name": f.name, "points": f.points, "reason": f.reason} for f in assessment.factors
             ],
         }
-        pipeline_run.risk_inputs_json = signals
+        pipeline_run.risk_inputs_json = {
+            **signals,
+            "sensitive_files": change.sensitive_files,
+            "change_source": change.source,
+        }
         pipeline_run.risk_provider = "deterministic"
         pipeline_run.risk_model = "pipelineiq"
 

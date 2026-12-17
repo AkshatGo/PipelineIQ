@@ -147,6 +147,19 @@ class GitHubAppClient:
             raise GitHubAppError(f"Failed to get commit: {response.text}")
         return response.json()  # type: ignore[no-any-return]
 
+    async def get_commit_details(
+        self, installation_id: int, owner: str, repo: str, sha: str
+    ) -> dict[str, Any]:
+        """Get a commit with its parents, stats and changed files (REST commits API)."""
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(
+                f"{self.settings.GITHUB_API_URL}/repos/{owner}/{repo}/commits/{sha}",
+                headers=await self._get_headers(installation_id),
+            )
+        if response.is_error:
+            raise GitHubAppError(f"Failed to get commit details: {response.text}")
+        return response.json()  # type: ignore[no-any-return]
+
     async def get_compare(
         self, installation_id: int, owner: str, repo: str, base: str, head: str
     ) -> dict[str, Any]:

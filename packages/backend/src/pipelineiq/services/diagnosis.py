@@ -62,6 +62,23 @@ async def fetch_workflow_diff(
         return None
 
 
+async def fetch_parent_sha(
+    client: GitHubAppClient,
+    installation_id: int,
+    owner: str,
+    repo: str,
+    sha: str,
+) -> str | None:
+    """Return the first parent of a commit, or None if it can't be determined."""
+    try:
+        commit = await client.get_commit(installation_id, owner, repo, sha)
+    except Exception:
+        return None
+    parents = commit.get("parents") or []
+    parent = parents[0].get("sha") if parents else None
+    return parent if isinstance(parent, str) else None
+
+
 def format_diff_for_llm(diff_data: dict[str, Any] | None) -> str:
     """Format GitHub compare API response for LLM consumption."""
     if not diff_data:
@@ -137,19 +154,21 @@ async def run_diagnosis(
     diff_text = "No diff available."
     if pipeline_run.repository_full_name and pipeline_run.commit_sha:
         owner, repo = pipeline_run.repository_full_name.split("/", 1)
-        # Try to get the base commit SHA from the workflow run
-        # For push events, base is typically the previous commit on the branch
-        # For PR events, base is the target branch HEAD
-        base_sha = pipeline_run.commit_sha  # Will be overridden by get_compare if needed
-        diff_data = await fetch_workflow_diff(
-            client,
-            pipeline_run.installation_id or 0,
-            owner,
-            repo,
-            base_sha,
-            pipeline_run.commit_sha,
+        # Compare the failing commit with its parent so the LLM sees what actually changed.
+        # (Comparing a commit with itself always yields an empty diff.)
+        base_sha = await fetch_parent_sha(
+            client, pipeline_run.installation_id or 0, owner, repo, pipeline_run.commit_sha
         )
-        diff_text = format_diff_for_llm(diff_data)
+        if base_sha:
+            diff_data = await fetch_workflow_diff(
+                client,
+                pipeline_run.installation_id or 0,
+                owner,
+                repo,
+                base_sha,
+                pipeline_run.commit_sha,
+            )
+            diff_text = format_diff_for_llm(diff_data)
 
     messages = build_diagnosis_prompt(
         error_logs=error_logs,
