@@ -1,4 +1,4 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Response
 
 from pipelineiq import __version__
 from pipelineiq.config import get_settings
@@ -20,13 +20,16 @@ async def health() -> HealthResponse:
 
 
 @router.get("/ready", response_model=ReadinessResponse)
-async def readiness() -> ReadinessResponse:
+async def readiness(response: Response) -> ReadinessResponse:
     settings = get_settings()
     checks = {
         "api": "ready",
         "database": "ready" if database_state.ready else "unavailable",
-        "kafka": "configured" if settings.KAFKA_ENABLED else "disabled",
+        "kafka": "not_implemented" if settings.KAFKA_ENABLED else "disabled",
         "slack": "configured" if settings.SLACK_ENABLED else "disabled",
     }
     status = "ready" if database_state.ready else "degraded"
+    # Load balancers and orchestrators route on the status code, not the body.
+    if not database_state.ready:
+        response.status_code = 503
     return ReadinessResponse(status=status, checks=checks)

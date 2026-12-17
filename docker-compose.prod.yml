@@ -1,8 +1,8 @@
 services:
   mongodb:
     image: mongo:7
-    ports:
-      - "27017:27017"
+    restart: unless-stopped
+    # No published port: only the backend on the compose network can reach MongoDB.
     environment:
       MONGO_INITDB_DATABASE: pipelineiq
     volumes:
@@ -19,32 +19,20 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
+    restart: unless-stopped
+    env_file:
+      - .env.production
     environment:
+      # Compose-specific overrides; everything else comes from .env.production
+      # (copy .env.production.example and fill it in).
+      - APP_ENV=production
       - MONGODB_URI=mongodb://mongodb:27017
-      - MONGODB_DB_NAME=pipelineiq
-      - JWT_SECRET=${JWT_SECRET}
-      - JWT_ALGORITHM=HS256
-      - SESSION_EXPIRY_DAYS=15
-      - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
-      - COOKIE_SECURE=false
-      - COOKIE_DOMAIN=
-      - RESET_CI_CD_STATE_ON_STARTUP=false
-      - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID}
-      - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET}
-      - GITHUB_REDIRECT_URI=${GITHUB_REDIRECT_URI}
-      - GITHUB_OAUTH_SCOPES=read:user read:org
-      - GITHUB_APP_ID=${GITHUB_APP_ID}
-      - GITHUB_APP_SLUG=${GITHUB_APP_SLUG}
-      - GITHUB_APP_INSTALL_URL=${GITHUB_APP_INSTALL_URL}
-      - GITHUB_APP_WEBHOOK_SECRET=${GITHUB_APP_WEBHOOK_SECRET}
-      - GITHUB_APP_PRIVATE_KEY=${GITHUB_APP_PRIVATE_KEY}
       - KAFKA_ENABLED=false
-      - SLACK_ENABLED=false
     depends_on:
       mongodb:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://localhost:8000/health', timeout=5).raise_for_status()"]
+      test: ["CMD", "python", "-c", "import httpx; httpx.get('http://127.0.0.1:8000/ready', timeout=5).raise_for_status()"]
       interval: 30s
       timeout: 10s
       start_period: 10s

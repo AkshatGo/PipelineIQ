@@ -1,5 +1,7 @@
 """Audit log API endpoints."""
 
+from datetime import datetime
+
 from beanie import PydanticObjectId, SortDirection
 from fastapi import APIRouter, Query, Request
 
@@ -64,8 +66,14 @@ async def get_incident_timeline(
             message="Incident not found",
         )
 
-    # Check ownership
-    if str(pipeline_run.workspace_id) != str(owner_id):
+    # The run belongs to a workspace; the workspace belongs to the user.
+    from pipelineiq.models import Workspace
+
+    owning_workspace = await Workspace.find_one(
+        Workspace.id == pipeline_run.workspace_id,
+        Workspace.owner_id == owner_id,
+    )
+    if owning_workspace is None:
         raise PipelineIQError(
             status_code=403,
             code="FORBIDDEN",
@@ -116,13 +124,9 @@ async def get_workspace_events(
     if event_type:
         query = query.find(IncidentEvent.type == event_type)
     if from_timestamp:
-        from datetime import datetime
-        from_dt = datetime.fromisoformat(from_timestamp.replace("Z", "+00:00"))
-        query = query.find(IncidentEvent.timestamp >= from_dt)
+        query = query.find(IncidentEvent.timestamp >= _parse_timestamp(from_timestamp))
     if to_timestamp:
-        from datetime import datetime
-        to_dt = datetime.fromisoformat(to_timestamp.replace("Z", "+00:00"))
-        query = query.find(IncidentEvent.timestamp <= to_dt)
+        query = query.find(IncidentEvent.timestamp <= _parse_timestamp(to_timestamp))
 
     events = await query.sort([("timestamp", SortDirection.DESCENDING)]).limit(limit).to_list()
     return [_to_event_response(e) for e in events]
@@ -149,7 +153,11 @@ async def get_workspace_event_summary(
             message="Collaborative workspace not found",
         )
 
-    events = await IncidentEvent.find(IncidentEvent.workspace_id == workspace.id).to_list()
+    events = (
+        await IncidentEvent.find(IncidentEvent.workspace_id == workspace.id)
+        .limit(10_000)
+        .to_list()
+    )
 
     actor_type_breakdown: dict[str, int] = {}
     event_type_breakdown: dict[str, int] = {}
@@ -190,3 +198,13 @@ def _to_event_response(e: IncidentEvent) -> IncidentEventResponse:
         causation_id=e.causation_id,
         timestamp=e.timestamp.isoformat(),
     )
+
+def _parse_timestamp(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PipelineIQError(
+            status_code=422,
+            code="VALIDATION_ERROR",
+            message="Timestamps must be ISO 8601",
+        ) from exc

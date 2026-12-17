@@ -18,6 +18,7 @@ from pipelineiq.services.llm_gateway import (
 class MockSettings:
     GITHUB_TOKEN = "test-token"
     GITHUB_MODELS_API_BASE_URL = "https://models.github.ai/inference"
+    LLM_REQUEST_TIMEOUT_SECONDS = 30
     GROQ_API_KEY = "test-groq-key"
     GROQ_API_BASE_URL = "https://api.groq.com/openai/v1"
     OPENAI_API_KEY = "test-openai-key"

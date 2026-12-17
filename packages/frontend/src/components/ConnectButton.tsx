@@ -5,7 +5,7 @@ type ConnectButtonProps = {
   label?: string;
 };
 
-export function ConnectButton({ href = '#connect', label = 'Connect GitHub — it\'s free' }: ConnectButtonProps) {
+export function ConnectButton({ href = '/login', label = 'Connect GitHub — it\'s free' }: ConnectButtonProps) {
   return (
     <a
       href={href}

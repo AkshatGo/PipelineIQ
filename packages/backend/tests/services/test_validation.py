@@ -1,12 +1,13 @@
 """Tests for ValidationService."""
 
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from beanie import PydanticObjectId
 
-from pipelineiq.services.validation import ValidationService
 from pipelineiq.models import ValidationRun
+from pipelineiq.services.validation import ValidationService
 
 
 @pytest.fixture

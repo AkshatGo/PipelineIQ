@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import re
 from dataclasses import dataclass, field
 from enum import Enum
@@ -49,9 +48,9 @@ class ConstraintType(str, Enum):
 class AIConstraint(BaseModel):
     """Safety constraint for AI agents."""
 
-    type: "ConstraintType"
+    type: ConstraintType
     pattern: str | None = None
-    operations: list["AICapability"] | None = None
+    operations: list[AICapability] | None = None
     branches: list[str] | None = None
     reason: str
     severity: str = "error"
@@ -62,9 +61,9 @@ class AgentConfig(BaseModel):
 
     agent_type: str
     name: str
-    permission: "AIPermissionLevel" = AIPermissionLevel.SUGGESTION_ONLY
-    capabilities: list["AICapability"] = Field(default_factory=list)
-    constraints: list["AIConstraint"] = Field(default_factory=list)
+    permission: AIPermissionLevel = AIPermissionLevel.SUGGESTION_ONLY
+    capabilities: list[AICapability] = Field(default_factory=list)
+    constraints: list[AIConstraint] = Field(default_factory=list)
     fallback_provider: str | None = None
     max_tokens: int = 8000
     temperature: float = 0.1
@@ -76,26 +75,31 @@ class SafetyCheckResult(BaseModel):
     allowed: bool
     reason: str | None = None
     requires_approval: bool = False
-    matched_constraints: list["AIConstraint"] = Field(default_factory=list)
+    matched_constraints: list[AIConstraint] = Field(default_factory=list)
     safe_change: bool = False
 
 
 class SafetyCheckRequest(BaseModel):
     agent_type: str
-    operation: "AICapability"
+    operation: AICapability
     file_path: str | None = None
     branch: str | None = None
 
 
 if TYPE_CHECKING:
-    from pipelineiq.services.ai_safety import AICapability, ConstraintType, AIConstraint, AgentConfig
+    from pipelineiq.services.ai_safety import (
+        AgentConfig,
+        AICapability,
+        AIConstraint,
+        ConstraintType,
+    )
 
 
 @dataclass
 class AISafetyService:
     """Service for enforcing AI safety constraints."""
 
-    DEFAULT_AGENTS: dict[str, "AgentConfig"] = field(
+    DEFAULT_AGENTS: dict[str, AgentConfig] = field(
         default_factory=lambda: {
             "monitor": AgentConfig(
                 agent_type="monitor",
@@ -177,17 +181,17 @@ class AISafetyService:
         }
     )
 
-    def get_agent_config(self, agent_type: str) -> "AgentConfig | None":
+    def get_agent_config(self, agent_type: str) -> AgentConfig | None:
         """Get configuration for an agent type."""
         return self.DEFAULT_AGENTS.get(agent_type)
 
     def check_safety(
         self,
         agent_type: str,
-        operation: "AICapability",
+        operation: AICapability,
         file_path: str | None = None,
         branch: str | None = None,
-    ) -> "SafetyCheckResult":
+    ) -> SafetyCheckResult:
         """Check if an AI operation is allowed under safety constraints."""
         config = self.get_agent_config(agent_type)
         if not config:
@@ -270,8 +274,8 @@ class AISafetyService:
 
     def _is_safe_change(
         self,
-        config: "AgentConfig",
-        operation: "AICapability",
+        config: AgentConfig,
+        operation: AICapability,
         file_path: str | None,
         branch: str | None,
     ) -> bool:
@@ -308,15 +312,15 @@ class AISafetyService:
 
         return any(re.match(pattern, file_path) for pattern in safe_patterns)
 
-    def register_agent(self, agent_type: str, config: "AgentConfig") -> None:
+    def register_agent(self, agent_type: str, config: AgentConfig) -> None:
         """Register a custom agent configuration."""
         self.DEFAULT_AGENTS[agent_type] = config
 
 
-_ai_safety_service: "AISafetyService" | None = None
+_ai_safety_service: AISafetyService | None = None
 
 
-def get_ai_safety_service() -> "AISafetyService":
+def get_ai_safety_service() -> AISafetyService:
     """Get or create the global AI safety service instance."""
     global _ai_safety_service
     if _ai_safety_service is None:

@@ -32,7 +32,7 @@ export function Nav() {
           ))}
         </ul>
         <a
-          href="#connect"
+          href="/login"
           className="inline-flex items-center gap-2 whitespace-nowrap rounded-md bg-copper px-4 py-2 text-sm font-semibold text-ink transition-[filter,transform] duration-150 ease-out hover:brightness-110 active:scale-[0.98]"
         >
           <GitHubMark />

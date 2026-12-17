@@ -87,6 +87,8 @@ class GitHubModelsProvider(BaseLLMProvider):
         self.client = AsyncOpenAI(
             api_key=settings.GITHUB_TOKEN,
             base_url=settings.GITHUB_MODELS_API_BASE_URL,
+            timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
+            max_retries=1,
         )
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -115,7 +117,7 @@ class GitHubModelsProvider(BaseLLMProvider):
             raise LLMProviderError(Provider.GITHUB_MODELS, str(exc), exc) from exc
 
     def get_default_model(self) -> str:
-        return "gpt-4o-mini"
+        return "openai/gpt-4o-mini"
 
 
 class GroqProvider(BaseLLMProvider):
@@ -126,6 +128,8 @@ class GroqProvider(BaseLLMProvider):
         self.client = AsyncOpenAI(
             api_key=settings.GROQ_API_KEY,
             base_url=settings.GROQ_API_BASE_URL,
+            timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
+            max_retries=1,
         )
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -165,6 +169,8 @@ class OpenAIProvider(BaseLLMProvider):
         self.client = AsyncOpenAI(
             api_key=settings.OPENAI_API_KEY,
             base_url=settings.OPENAI_API_BASE_URL,
+            timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
+            max_retries=1,
         )
 
     async def complete(self, request: LLMRequest) -> LLMResponse:
@@ -277,39 +283,41 @@ class LLMGateway:
                 return OpenAIProvider(self.settings)
         return None
 
+    def _agent_route(self, agent: AgentType) -> list[tuple[str, str | None]]:
+        """Configured (provider, model) pairs for an agent: primary first, then fallback."""
+        prefix = agent.value.upper()
+        primary = getattr(self.settings, f"{prefix}_AGENT_PRIMARY_PROVIDER", None)
+        primary_model = getattr(self.settings, f"{prefix}_AGENT_PRIMARY_MODEL", None)
+        fallback = getattr(self.settings, f"{prefix}_AGENT_FALLBACK_PROVIDER", None)
+        fallback_model = getattr(self.settings, f"{prefix}_AGENT_FALLBACK_MODEL", None)
+        route: list[tuple[str, str | None]] = []
+        if primary:
+            route.append((primary, primary_model))
+        if fallback:
+            route.append((fallback, fallback_model))
+        return route
+
     def _get_fallback_chain(self, agent: AgentType) -> list[Provider]:
         """Get the fallback chain for an agent type."""
-        if agent == AgentType.MONITOR:
-            primary = getattr(self.settings, "MONITOR_AGENT_PRIMARY_PROVIDER", "github_models")
-            fallback = getattr(self.settings, "MONITOR_AGENT_FALLBACK_PROVIDER", "groq")
-        elif agent == AgentType.DIAGNOSIS:
-            primary = getattr(self.settings, "DIAGNOSIS_AGENT_PRIMARY_PROVIDER", "groq")
-            fallback = getattr(self.settings, "DIAGNOSIS_AGENT_FALLBACK_PROVIDER", "github_models")
-        elif agent == AgentType.RISK:
-            primary = getattr(self.settings, "RISK_AGENT_PRIMARY_PROVIDER", "github_models")
-            fallback = getattr(self.settings, "RISK_AGENT_FALLBACK_PROVIDER", "groq")
-        elif agent == AgentType.AUTOFIX:
-            primary = getattr(self.settings, "AUTOFIX_AGENT_PRIMARY_PROVIDER", "github_models")
-            fallback = getattr(self.settings, "AUTOFIX_AGENT_FALLBACK_PROVIDER", "groq")
-        else:
-            return [Provider.GITHUB_MODELS, Provider.GROQ, Provider.OPENAI]
-
-        chain = []
-        try:
-            chain.append(Provider(primary))
-        except ValueError:
-            pass
-        try:
-            chain.append(Provider(fallback))
-        except ValueError:
-            pass
-
-        # Add remaining providers
+        chain: list[Provider] = []
+        for provider_name, _model in self._agent_route(agent):
+            try:
+                provider = Provider(provider_name)
+            except ValueError:
+                continue
+            if provider not in chain:
+                chain.append(provider)
         for p in Provider:
             if p not in chain:
                 chain.append(p)
-
         return chain
+
+    def _model_for(self, agent: AgentType, provider: Provider) -> str | None:
+        """The model configured for this agent on this provider, if any."""
+        for provider_name, model in self._agent_route(agent):
+            if provider_name == provider.value and model:
+                return model
+        return None
 
     async def complete(
         self,
@@ -334,12 +342,14 @@ class LLMGateway:
             if not llm_provider:
                 continue
 
-            if model is None:
-                model = llm_provider.get_default_model()
+            # Model names are provider-specific: never reuse one provider's model on another.
+            provider_model = (
+                model or self._model_for(agent, provider) or llm_provider.get_default_model()
+            )
 
             request = LLMRequest(
                 messages=messages,
-                model=model,
+                model=provider_model,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 response_format=response_format,

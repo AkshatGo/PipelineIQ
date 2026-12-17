@@ -55,7 +55,7 @@ class ConnectionManager:
         self.active_connections[workspace_id].append(websocket)
 
     def disconnect(self, workspace_id: str, websocket: WebSocket) -> None:
-        if workspace_id in self.active_connections:
+        if websocket in self.active_connections.get(workspace_id, []):
             self.active_connections[workspace_id].remove(websocket)
             if not self.active_connections[workspace_id]:
                 del self.active_connections[workspace_id]
@@ -166,11 +166,11 @@ async def create_workspace(
     collaborative_workspace = await create_collaborative_workspace(pipeline_run, owner_object_id)
 
     # Initialize documents from GitHub
-    if pipeline_run.github_installation_id:
+    if pipeline_run.installation_id:
         settings = get_settings()
         client = GitHubAppClient(settings)
         await initialize_workspace_documents(
-            collaborative_workspace, client, pipeline_run.github_installation_id
+            collaborative_workspace, client, pipeline_run.installation_id
         )
 
     collaborative_workspace.status = "active"
@@ -238,7 +238,7 @@ async def update_document(
     workspace = await get_workspace_or_404(workspace_id, owner_id)
 
     content = payload.get("content")
-    if content is None:
+    if not isinstance(content, str):
         raise PipelineIQError(
             status_code=400,
             code="INVALID_PAYLOAD",
@@ -250,7 +250,14 @@ async def update_document(
     if yjs_state:
         import base64
 
-        yjs_bytes = base64.b64decode(yjs_state)
+        try:
+            yjs_bytes = base64.b64decode(yjs_state, validate=True)
+        except ValueError as exc:
+            raise PipelineIQError(
+                status_code=400,
+                code="INVALID_PAYLOAD",
+                message="yjs_state must be base64",
+            ) from exc
 
     owner_object_id = PydanticObjectId(owner_id)
     workspace_id_obj = workspace.id
@@ -453,6 +460,16 @@ async def start_validation(
         version_id = latest_version.id
     else:
         version_id = PydanticObjectId(version_id_str)
+        owned_version = await DocumentVersion.find_one(
+            DocumentVersion.id == version_id,
+            DocumentVersion.workspace_id == workspace.id,
+        )
+        if owned_version is None:
+            raise PipelineIQError(
+                status_code=404,
+                code="VERSION_NOT_FOUND",
+                message="Version not found",
+            )
 
     workspace_id_obj = workspace.id
     assert workspace_id_obj is not None
@@ -498,13 +515,21 @@ async def get_sync_status(
 @router.websocket("/{workspace_id}/ws")
 async def websocket_endpoint(websocket: WebSocket, workspace_id: str) -> None:
     """WebSocket endpoint for real-time collaborative editing."""
-    # Authenticate via query parameter token
-    token = websocket.query_params.get("token")
+    settings = get_settings()
+    # Browsers send cookies on cross-site WebSocket handshakes, so the Origin must be
+    # checked or any site could open a socket with the user's session.
+    origin = websocket.headers.get("origin")
+    if origin is not None and origin.rstrip("/") != settings.FRONTEND_URL.rstrip("/"):
+        await websocket.close(code=4003, reason="Origin not allowed")
+        return
+    # Prefer the HttpOnly session cookie; a query token leaks into proxy and access logs.
+    token = websocket.cookies.get(settings.SESSION_COOKIE_NAME) or websocket.query_params.get(
+        "token"
+    )
     if not token:
         await websocket.close(code=4001, reason="Authentication required")
         return
 
-    settings = get_settings()
     try:
         claims = decode_token(token, expected_kind=TokenKind.SESSION, settings=settings)
     except TokenValidationError:
@@ -587,10 +612,10 @@ async def websocket_endpoint(websocket: WebSocket, workspace_id: str) -> None:
 
     except WebSocketDisconnect:
         manager.disconnect(workspace_id, websocket)
-    except Exception as e:
+    except Exception:
         manager.disconnect(workspace_id, websocket)
         try:
-            await websocket.close(code=4000, reason=str(e))
+            await websocket.close(code=4000, reason="Internal error")
         except Exception:
             pass
 

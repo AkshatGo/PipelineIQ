@@ -23,6 +23,9 @@ from pipelineiq.models import (
     WorkspaceDocument,
     utc_now,
 )
+from pipelineiq.services.repo_context import fetch_commit_diff, fetch_text_file
+
+MAX_WORKSPACE_DOCUMENTS = 50
 
 # Legacy workspace functions (for backward compatibility)
 
@@ -144,74 +147,38 @@ async def initialize_workspace_documents(
 
     owner, repo = collaborative_workspace.repository_full_name.split("/", 1)
 
-    # Get the tree at the head commit
-    try:
-        commit = await client.get_commit(
-            installation_id=installation_id,
-            owner=owner,
-            repo=repo,
-            sha=collaborative_workspace.head_sha,
+    # Load only the files the failing commit touched. Walking the whole tree costs one
+    # GitHub API call per file, which blows the rate limit and the request timeout on any
+    # real repository.
+    diff = await fetch_commit_diff(
+        client, installation_id, owner, repo, collaborative_workspace.head_sha
+    )
+    documents: list[WorkspaceDocument] = []
+    for changed in (diff or {}).get("files", [])[:MAX_WORKSPACE_DOCUMENTS]:
+        path = changed.get("filename")
+        if not path or changed.get("status") == "removed":
+            continue
+        content = await fetch_text_file(
+            client, installation_id, owner, repo, path, collaborative_workspace.head_sha
         )
-        tree_sha = commit.get("tree", {}).get("sha")
-        if not tree_sha:
-            return []
-
-        tree = await client.get_tree(installation_id, owner, repo, tree_sha, recursive=True)
-        files = tree.get("tree", [])
-
-        documents = []
-        for file in files:
-            if file.get("type") != "blob":
-                continue
-
-            path = file.get("path", "")
-            if not path:
-                continue
-
-            # Skip binary files and large files
-            if file.get("size", 0) > 100_000:  # 100KB limit
-                continue
-
-            # Determine language from extension
-            language = _detect_language(path)
-
-            # Fetch file content
-            content_result = await client.get_file_content(
-                installation_id=installation_id,
-                owner=owner,
-                repo=repo,
-                path=path,
-                ref=collaborative_workspace.head_sha,
-            )
-
-            if not content_result or "content" not in content_result:
-                continue
-
-            import base64
-
-            try:
-                content = base64.b64decode(content_result["content"]).decode("utf-8")
-            except Exception:
-                continue
-
-            doc = WorkspaceDocument(
+        if content is None or len(content) > 100_000:
+            continue
+        documents.append(
+            WorkspaceDocument(
                 workspace_id=collaborative_workspace.id,
                 path=path,
-                language=language,
+                language=_detect_language(path),
                 content=content,
                 original_content=content,
                 version=0,
                 last_modified_by=collaborative_workspace.owner_id,
                 is_binary=False,
             )
-            documents.append(doc)
+        )
 
-        if documents:
-            await WorkspaceDocument.insert_many(documents)
-
-        return documents
-    except Exception:
-        return []
+    if documents:
+        await WorkspaceDocument.insert_many(documents)
+    return documents
 
 
 async def get_workspace_documents(

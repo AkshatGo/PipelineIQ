@@ -45,6 +45,9 @@ class MockPipelineRun:
 
 
 class MockGitHubAppClient:
+    async def get_parent_sha(self, installation_id, owner, repo, sha):
+        return "parent000"
+
     async def get_compare(self, installation_id, owner, repo, base, head):
         return {
             "files": [

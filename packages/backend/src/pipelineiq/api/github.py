@@ -14,7 +14,7 @@ from pipelineiq.services.github_webhooks import (
     WebhookReceipt,
     verify_webhook_signature,
 )
-from pipelineiq.services.pipeline_runtime import process_pipeline_run_inline
+from pipelineiq.services.pipeline_runtime import get_pipeline_runtime
 
 router = APIRouter(tags=["github"])
 
@@ -109,9 +109,9 @@ async def receive_github_webhook(
             message=str(exc),
         ) from exc
 
-    # Trigger inline pipeline processing if Kafka is not enabled
-    settings = get_settings()
-    if not settings.KAFKA_ENABLED and not receipt.ignored and not receipt.duplicate:
-        await process_pipeline_run_inline(x_github_delivery, settings)
+    # Answer GitHub right away; the slow stages (log download, LLM calls) run in the
+    # background. Kafka is not wired up yet, so processing is always in-process.
+    if not receipt.ignored and not receipt.duplicate:
+        get_pipeline_runtime(settings).submit(x_github_delivery)
 
     return receipt

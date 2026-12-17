@@ -10,12 +10,12 @@ from beanie import PydanticObjectId
 from pipelineiq.auth.crypto import SecretCipher
 from pipelineiq.auth.tokens import TokenKind, create_token, decode_token
 from pipelineiq.config import Settings
-from pipelineiq.errors import PipelineIQError as GitHubAppError
-from pipelineiq.github.github_app_client import GitHubAppClient
+from pipelineiq.errors import PipelineIQError
+from pipelineiq.github.github_app_client import GitHubAppClient, GitHubAppError
 from pipelineiq.models import Workspace, utc_now
 
 
-class GitHubAppInstallationError(GitHubAppError):
+class GitHubAppInstallationError(PipelineIQError):
     """Custom exception for GitHub App installation errors."""
 
     def __init__(self, code: str, message: str, status_code: int = 400) -> None:

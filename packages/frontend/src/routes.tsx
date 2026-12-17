@@ -1,6 +1,6 @@
 
-import React from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
+import { App } from './App';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 import { LoginPage } from './pages/LoginPage';
@@ -21,22 +21,13 @@ export function RoutesApp() {
     <QueryClientProvider client={queryClient}>
       <Routes>
         <Route path="/login" element={<LoginPage />} />
-        <Route path="/" element={<Navigate to="/dashboard" replace />} />
+        <Route path="/" element={<App />} />
         <Route path="/dashboard" element={<DashboardPage />} />
         <Route path="/workspace/:workspaceId" element={<WorkspacePage />} />
         <Route path="/autofix/report" element={<AutoFixReportPage />} />
         <Route path="/autofix/feedback" element={<AutoFixFeedbackPage />} />
-        <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </QueryClientProvider>
-  );
-}
-
-export function RootApp() {
-  return (
-    <React.StrictMode>
-      <RoutesApp />
-      {/* <ReactQueryDevtools initialIsOpen={false} /> */}
-    </React.StrictMode>
   );
 }

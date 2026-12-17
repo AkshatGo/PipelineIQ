@@ -164,6 +164,7 @@ class PipelineRunResponse(BaseModel):
     diagnosis_status: str
     risk_status: str
     monitor_summary: str | None = None
+    monitor_error: str | None = None
     monitor_report_json: dict[str, Any]
     monitor_logs_excerpt: list[str]
     diagnosis_report: str | None = None
@@ -179,6 +180,7 @@ class PipelineRunResponse(BaseModel):
     autofix_status: str
     autofix_mode: str | None = None
     autofix_report_url: str | None = None
+    autofix_report_json: dict[str, Any] = Field(default_factory=dict)
     autofix_pr_url: str | None = None
     autofix_execution_id: str | None = None
     autofix_error: str | None = None
@@ -309,10 +311,11 @@ class WorkspaceParticipantResponse(BaseModel):
 
 class CollaborativeWorkspaceCreate(BaseModel):
     incident_id: str
-    repository_full_name: str
-    base_branch: str
-    head_branch: str
-    head_sha: str
+    # Ignored: the server derives these from the pipeline run so clients cannot spoof them.
+    repository_full_name: str | None = None
+    base_branch: str | None = None
+    head_branch: str | None = None
+    head_sha: str | None = None
 
 
 class CollaborativeWorkspaceResponse(BaseModel):
