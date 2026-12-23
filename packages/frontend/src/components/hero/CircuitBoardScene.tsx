@@ -273,8 +273,7 @@ const FLOATING_PARTICLE_FRAGMENT = `
 export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
   const mountRef = useRef<HTMLDivElement>(null);
   const [unsupported, setUnsupported] = useState(false);
-  const [pointer, setPointer] = useState({ x: 0, y: 0 });
-  const [easedPointer, setEasedPointer] = useState({ x: 0, y: 0 });
+
 
   // Trace shaders
   const traceMaterial = useMemo(() => new THREE.ShaderMaterial({
@@ -650,12 +649,14 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
     fill.position.set(6, 3, -5);
     scene.add(fill);
 
-    // Pointer tracking
+    // Keep per-frame data local to this renderer's lifetime.
+    const pointer = new THREE.Vector2();
+    const easedPointer = new THREE.Vector2();
     const onPointer = (e: PointerEvent) => {
-      setPointer({
-        x: (e.clientX / window.innerWidth) * 2 - 1,
-        y: (e.clientY / window.innerHeight) * 2 - 1,
-      });
+      pointer.set(
+        (e.clientX / window.innerWidth) * 2 - 1,
+        (e.clientY / window.innerHeight) * 2 - 1,
+      );
     };
 
     // Resize handler
@@ -714,7 +715,7 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
 
       // Update floating particles
       floatingParticles.forEach((p) => {
-        p.mesh.position.add(p.velocity);
+        p.mesh.position.addScaledVector(p.velocity, dt * 60);
         if (p.mesh.position.y > 2.5) p.mesh.position.y = -1;
         if (p.mesh.position.y < -1) p.mesh.position.y = 2.5;
         if (p.mesh.position.x > BW/2) p.mesh.position.x = -BW/2;
@@ -725,7 +726,7 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
 
       // Update data packets
       dataPackets.forEach((p) => {
-        p.progress += p.speed * 0.016;
+        p.progress += p.speed * dt;
         if (p.progress > 1) {
           p.progress = 0;
           p.speed = 0.15 + Math.random() * 0.1;
@@ -735,10 +736,7 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
       });
 
       // Smooth pointer easing
-      setEasedPointer(prev => ({
-        x: prev.x + (pointer.x - prev.x) * 0.05,
-        y: prev.y + (pointer.y - prev.y) * 0.05,
-      }));
+      easedPointer.lerp(pointer, 1 - Math.pow(0.95, dt * 60));
 
       // Beam sweep cycle
       const cycle = Math.floor(elapsed / CYCLE_S);
@@ -796,12 +794,8 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
       composer.render(dt);
     };
 
-    raf = requestAnimationFrame(tick);
-
-    // Event listeners
-    if (!reducedMotion) {
-      window.addEventListener('pointermove', onPointer, { passive: true });
-    }
+    // Resize already renders a still frame for reduced motion.
+    if (!reducedMotion) raf = requestAnimationFrame(tick);
 
     return () => {
       cancelAnimationFrame(raf);
@@ -809,6 +803,8 @@ export function CircuitBoardScene({ reducedMotion }: CircuitBoardSceneProps) {
       ro.disconnect();
       io?.disconnect();
       disposables.forEach((d) => d.dispose());
+      bloomPass.dispose();
+      fxaaPass.dispose();
       composer.dispose();
       renderer.dispose();
       if (canvas.parentNode === mount) mount.removeChild(canvas);
