@@ -1,8 +1,12 @@
 import { useReducedMotion } from 'framer-motion';
 import { PlayIcon } from 'lucide-react';
-import { CircuitBoardScene } from './CircuitBoardScene';
+import { lazy, Suspense } from 'react';
 import { HealedCounter } from './HealedCounter';
 import { ConnectButton } from '../ConnectButton';
+
+const CircuitBoardScene = lazy(() =>
+  import('./CircuitBoardScene').then(module => ({ default: module.CircuitBoardScene })),
+);
 
 export function Hero() {
   const reduced = useReducedMotion() ?? false;
@@ -13,7 +17,9 @@ export function Hero() {
         className="pointer-events-none absolute inset-0 opacity-30 lg:left-[38%] lg:opacity-100"
         aria-hidden="true"
       >
-        <CircuitBoardScene reducedMotion={reduced} />
+        <Suspense fallback={null}>
+          <CircuitBoardScene reducedMotion={reduced} />
+        </Suspense>
       </div>
 
       <div className="relative z-10 mx-auto flex min-h-[640px] max-w-7xl items-center px-5 pb-20 pt-20 md:px-8 lg:min-h-[740px] lg:pb-28 lg:pt-24">
